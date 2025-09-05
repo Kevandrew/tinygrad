@@ -3,6 +3,7 @@ import functools, operator
 from dataclasses import dataclass, field
 from tinygrad.dtype import dtypes, PtrDType, ImageDType, AddrSpace
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, RewriteNotReady, _substitute
+from tinygrad.uop.symbolic import parse_valid
 from tinygrad.helpers import argsort, prod, all_same, pluralize, getenv, RANGEIFY
 from tinygrad.schedule.multi import multi_pm
 
@@ -290,6 +291,81 @@ pm_rangeify = pm_mops+PatternMatcher([
 
 # 3.2 cat: split WHERE-gated value into per-segment ranges
 
+def _flatten_add_where(x:UOp) -> list[tuple[UOp, UOp]]|None:
+  # list of (cond, val) if x == add(where(cond, val, 0), ...)
+  terms = _flatten_add(x)
+  out: list[tuple[UOp, UOp]] = []
+  for t in terms:
+    if t.op is not Ops.WHERE: return None
+    cond, a, b = t.src
+    # else must be 0
+    if not (b.op is Ops.CONST and b.arg == 0): return None
+    out.append((cond, a))
+  return out
+
+def _add_valid_to_index(idx:UOp, valid:UOp) -> UOp:
+  # handle INDEX or CAST(INDEX(...))
+  if idx.op is Ops.CAST and idx.src[0].op is Ops.INDEX:
+    new_index = idx.src[0].replace(src=(idx.src[0].src[0], idx.src[0].src[1], valid))
+    return new_index.cast(idx.dtype)
+  if idx.op is Ops.INDEX:
+    srcs = (idx.src[0], idx.src[1], valid)
+    return idx.replace(src=srcs)
+  return None
+
+def _extract_interval(cond:UOp) -> tuple[UOp, int, int] | None:
+  # accept (j >= s) & (j < e) in any order
+  parts = list(cond.split_uop(Ops.AND))
+  if len(parts) == 0 or len(parts) > 2: return None
+  j, s, e = None, None, None
+  for p in parts:
+    try:
+      X, is_upper, c = parse_valid(p)
+    except ValueError:
+      return None
+    # normalize to j and integer c
+    if X.op is not Ops.RANGE: return None
+    if j is None: j = X
+    elif j is not X: return None
+    if is_upper:
+      # X <= c -> upper bound inclusive, we want exclusive end
+      e = int(c)+1
+    else:
+      # X >= c -> lower bound
+      s = int(c)
+  if j is None or s is None or e is None or e <= s: return None
+  return j, s, e
+
+def split_cat_where(store:UOp):
+  # match STORE(index(...), add(where(...), where(...), ...), *rngs)
+  if store.op is not Ops.STORE: return None
+  idx_or_cast, val = store.src[0], store.src[1]
+  if (pairs := _flatten_add_where(val)) is None: return None
+  stores = []
+  for cond, aval in pairs:
+    # prefer range split; fallback to index gating
+    iv = _extract_interval(cond)
+    if iv is None:
+      # fallback: keep valid gating at index level
+      new_idx = _add_valid_to_index(idx_or_cast, cond)
+      if new_idx is None: return None
+      stores.append(UOp.store(new_idx, aval, *store.src[2:], dtype=store.dtype))
+      continue
+    j, s, e = iv
+    # new RANGE for this segment
+    j2 = UOp.range(e - s, j.arg)
+    # substitute j -> j2 + s; update ranges to use j2
+    offs = UOp.const(dtypes.int, s)
+    subs = {j: j2 + offs}
+    new_idx = idx_or_cast.substitute(subs)
+    new_val = aval.substitute(subs)
+    new_ranges = tuple(j2 if r is j else r for r in store.src[2:])
+    stores.append(UOp.store(new_idx, new_val, *new_ranges, dtype=store.dtype))
+  return UOp(Ops.SINK, dtypes.void, tuple(stores))
+
+pm_split_cat_where = PatternMatcher([
+  (UPat(Ops.STORE, name="store"), split_cat_where),
+])
 
 # ***** cat: detect and map *****
 
@@ -509,3 +585,23 @@ def get_rangeify_map(sink:UOp) -> dict[UOp, UOp]:
 
   tensor_map = graph_rewrite_map(tensor_map[sink], pm_add_buffers, bottom_up=True, input_map=tensor_map, name="add buffers")
   # split cat-style WHERE-gated stores into separate index-gated stores
+  tensor_map = graph_rewrite_map(tensor_map[sink], pm_split_cat_where, bottom_up=True, input_map=tensor_map, name="split cat where")
+  tensor_map = graph_rewrite_map(tensor_map[sink], split_kernels, input_map=tensor_map, name="split kernels")
+
+  # if a kernel depends on a buffer, and that buffer is later assigned to, make the assign depend on the kernel's assign
+  kernel_assign: dict[UOp, UOp] = {}
+  assign_rep: dict[UOp, UOp] = {}
+  for u in tensor_map[sink].toposort():
+    if u.op is not Ops.ASSIGN: continue
+    kernel_assign[u.buf_uop] = u
+    for s in u.src[1].src:
+      # TODO: this is probably broken for MSELECT/MSTACK
+      if s.op is not Ops.BUFFER or s is u.buf_uop or (a:=kernel_assign.get(s)) is None: continue
+      if any(x.op is Ops.ASSIGN and x.buf_uop is s for x in u.toposort()):
+        raise RuntimeError(f"cycle detected in graph, kernel for {u.buf_uop} must either depend on ASSIGN or BUFFER")
+      assign_rep[a] = kernel_assign[s] = a.replace(src=a.src+(u,))
+  if assign_rep:
+    tensor_map = graph_rewrite_map(tensor_map[sink], _substitute, ctx=assign_rep, bottom_up=True, input_map=tensor_map, name="fix_assign")
+
+  if getenv("VIZ"): graph_rewrite(tensor_map[sink], PatternMatcher([]), name="View Kernel Graph")
+  return tensor_map
