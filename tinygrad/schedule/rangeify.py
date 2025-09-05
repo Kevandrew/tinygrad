@@ -303,14 +303,24 @@ def _flatten_add_where(x:UOp) -> list[tuple[UOp, UOp]]|None:
     out.append((cond, a))
   return out
 
-def _add_valid_to_index(idx:UOp, valid:UOp) -> UOp:
-  # handle INDEX or CAST(INDEX(...))
+def _add_valid_to_index(idx:UOp, valid:UOp) -> UOp|None:
+  # handle INDEX or CAST(INDEX(...)); append or AND with existing valid without losing dims
+  def _with_valid(ix:UOp) -> UOp:
+    base = ix.src[0]
+    dims = len(base.shape)
+    has_valid = len(ix.src) == dims + 2  # (base, dims..., valid)
+    if has_valid:
+      old_valid = ix.src[-1]
+      new_valid = old_valid & valid
+      new_src = ix.src[:-1] + (new_valid,)
+    else:
+      new_src = ix.src + (valid,)
+    return ix.replace(src=new_src)
+
   if idx.op is Ops.CAST and idx.src[0].op is Ops.INDEX:
-    new_index = idx.src[0].replace(src=(idx.src[0].src[0], idx.src[0].src[1], valid))
-    return new_index.cast(idx.dtype)
+    return _with_valid(idx.src[0]).cast(idx.dtype)
   if idx.op is Ops.INDEX:
-    srcs = (idx.src[0], idx.src[1], valid)
-    return idx.replace(src=srcs)
+    return _with_valid(idx)
   return None
 
 def _extract_interval(cond:UOp) -> tuple[UOp, int, int] | None:
@@ -352,8 +362,9 @@ def split_cat_where(store:UOp):
       stores.append(UOp.store(new_idx, aval, *store.src[2:], dtype=store.dtype))
       continue
     j, s, e = iv
-    # new RANGE for this segment
-    j2 = UOp.range(e - s, j.arg)
+    # new RANGE for this segment: fresh id (-1) and preserve axis type
+    at = j.arg[1] if isinstance(j.arg, tuple) and len(j.arg) >= 2 else AxisType.LOOP
+    j2 = UOp.range(e - s, -1, at)
     # substitute j -> j2 + s; update ranges to use j2
     offs = UOp.const(dtypes.int, s)
     subs = {j: j2 + offs}
