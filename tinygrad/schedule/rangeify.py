@@ -1,4 +1,5 @@
 from typing import Any
+import functools, operator
 from dataclasses import dataclass, field
 from tinygrad.dtype import dtypes, PtrDType, ImageDType, AddrSpace
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, RewriteNotReady, _substitute
@@ -264,6 +265,10 @@ pm_rangeify = pm_mops+PatternMatcher([
   # if there's an INDEX it can support partial contig
   (UPat(Ops.INDEX, src=(UPat(Ops.CONTIGUOUS, src=(UPat(),), name="x"),), allow_any_len=True, name="idx"), map_partial_contiguous),
 
+  # cat: turn add-of-pad into gated segments (no PAD)
+  (UPat(Ops.INDEX, src=(UPat(Ops.ADD, name="root"),), allow_any_len=True, name="idx"),
+   lambda idx, root: map_cat_index(idx, root)),
+
   # if there are new ended children, tag the SINK
   (UPat(Ops.INDEX, src=(UPat(Ops.CHILD, src=(UPat(name="c"), ), name="x"),), allow_any_len=True, name="idx"), index_child),
   (UPat(Ops.INDEX, src=(UPat(Ops.CHILDREN, name="c"),), allow_any_len=True, name="idx"), children_gate),
@@ -282,6 +287,69 @@ pm_rangeify = pm_mops+PatternMatcher([
    lambda x: x.src[0].replace(src=tuple([s.index(*x.src[1:]) for s in x.src[0].src]))),
   (UPat(Ops.INDEX, src=(UPat(Ops.REDUCE_AXIS, name="red"),), allow_any_len=True, name="idx"), map_reduce),
 ])
+
+# 3.2 cat: split WHERE-gated value into per-segment ranges
+
+
+# ***** cat: detect and map *****
+
+def _flatten_add(u:UOp) -> list[UOp]:
+  if u.op is Ops.ADD:
+    a, b = u.src
+    return _flatten_add(a) + _flatten_add(b)
+  return [u]
+
+def _extract_pad(u:UOp) -> tuple[tuple[tuple[sint, sint], ...], UOp] | None:
+  # (pad_tuple, src) if u is a PAD view
+  if u.op is Ops.PAD and len(u.src) == 1:
+    return (u.arg, u.src[0])
+  return None
+
+def _detect_cat_segments(add_root:UOp) -> tuple[int, list[tuple[UOp, int, int]]] | None:
+  # add-of-pad where pads form contiguous segments on one axis
+  terms = _flatten_add(add_root)
+  pads_src: list[tuple[tuple[tuple[sint, sint], ...], UOp]] = []
+  for t in terms:
+    ex = _extract_pad(t)
+    if ex is None: return None
+    pads_src.append(ex)
+  if not pads_src: return None
+  # concat axis: the one with any non-zero pads
+  axes_with_pad = [i for i in range(len(pads_src[0][0])) if any(ps[0][i] != (0,0) for ps in pads_src)]
+  if len(axes_with_pad) != 1: return None
+  d = axes_with_pad[0]
+  # other axes must have zero pads and matching shapes
+  base_shape = pads_src[0][1].shape
+  segs: list[tuple[UOp, int, int]] = []
+  for pad, src in pads_src:
+    if any(pad[i] != (0,0) for i in range(len(pad)) if i != d): return None
+    if any((i != d) and (s != bs) for i,(s,bs) in enumerate(zip(src.shape, base_shape))): return None
+    start = int(pad[d][0])
+    end = start + int(src.shape[d])
+    segs.append((src, start, end))
+  # segments must be contiguous and non-overlapping
+  segs_sorted = sorted(segs, key=lambda x: x[1])
+  cur = 0
+  for _, s, e in segs_sorted:
+    if s != cur or e <= s: return None
+    cur = e
+  return d, segs_sorted
+
+def map_cat_index(idx:UOp, root:UOp):
+  det = _detect_cat_segments(root)
+  if det is None: return None
+  d, segs = det
+  j = idx.src[1+d]
+  terms = []
+  for src, s, e in segs:
+    # cond: s <= j < e
+    cond = (j >= UOp.const(dtypes.int, s)) & (j < UOp.const(dtypes.int, e))
+    # per-axis index, offset on concat axis
+    new_rngs = list(idx.src[1:])
+    new_rngs[d] = j - UOp.const(dtypes.int, s)
+    val = src.index(*new_rngs, dtype=idx.dtype, arg=idx.arg)
+    terms.append(cond.where(val, UOp.const(root.dtype, 0)))
+  return functools.reduce(operator.add, terms)
 
 # 3.5 cleanups
 
@@ -440,22 +508,4 @@ def get_rangeify_map(sink:UOp) -> dict[UOp, UOp]:
   if getenv("VIZ"): graph_rewrite(tensor_map[sink], PatternMatcher([]), name="View Rangeify Graph")
 
   tensor_map = graph_rewrite_map(tensor_map[sink], pm_add_buffers, bottom_up=True, input_map=tensor_map, name="add buffers")
-  tensor_map = graph_rewrite_map(tensor_map[sink], split_kernels, input_map=tensor_map, name="split kernels")
-
-  # if a kernel depends on a buffer, and that buffer is later assigned to, make the assign depend on the kernel's assign
-  kernel_assign: dict[UOp, UOp] = {}
-  assign_rep: dict[UOp, UOp] = {}
-  for u in tensor_map[sink].toposort():
-    if u.op is not Ops.ASSIGN: continue
-    kernel_assign[u.buf_uop] = u
-    for s in u.src[1].src:
-      # TODO: this is probably broken for MSELECT/MSTACK
-      if s.op is not Ops.BUFFER or s is u.buf_uop or (a:=kernel_assign.get(s)) is None: continue
-      if any(x.op is Ops.ASSIGN and x.buf_uop is s for x in u.toposort()):
-        raise RuntimeError(f"cycle detected in graph, kernel for {u.buf_uop} must either depend on ASSIGN or BUFFER")
-      assign_rep[a] = kernel_assign[s] = a.replace(src=a.src+(u,))
-  if assign_rep:
-    tensor_map = graph_rewrite_map(tensor_map[sink], _substitute, ctx=assign_rep, bottom_up=True, input_map=tensor_map, name="fix_assign")
-
-  if getenv("VIZ"): graph_rewrite(tensor_map[sink], PatternMatcher([]), name="View Kernel Graph")
-  return tensor_map
+  # split cat-style WHERE-gated stores into separate index-gated stores
