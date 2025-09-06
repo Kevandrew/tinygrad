@@ -40,6 +40,17 @@ if __name__ == "__main__":
 
   if getenv("TORCHVIZ"): torch.cuda.memory._record_memory_history()
   model = Model().to(device)
+  # optional compile path
+  if getenv("COMPILE"):
+    try:
+      if str(device) == "tiny":
+        model = torch.compile(model, backend="tiny")
+      else:
+        model = torch.compile(model)
+      if DEBUG >= 1: print("compiled model with torch.compile")
+    except Exception as e:
+      # fallback gracefully if compile isn't available/supported in this environment
+      if DEBUG >= 1: print(f"torch.compile unavailable or failed: {e}")
   optimizer = optim.Adam(model.parameters(), 1e-3)
 
   loss_fn = nn.CrossEntropyLoss()
