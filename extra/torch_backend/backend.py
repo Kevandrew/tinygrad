@@ -2,7 +2,7 @@
 # A001 Variable `input` is shadowing a Python builtin
 # A002 Function argument `input` is shadowing a Python builtin
 # A006 Lambda argument `input` is shadowing a Python builtin
-from tinygrad import Tensor, dtypes, Device
+from tinygrad import Tensor, dtypes, Device, TinyJit
 from tinygrad.uop.ops import Ops
 from tinygrad.helpers import getenv, prod
 import torch.lib
@@ -22,6 +22,30 @@ def wrap(x:Tensor) -> torch.Tensor: return mod.wrap(x, _to_torch_dtype(x.dtype),
 def unwrap(x:torch.Tensor) -> Tensor:
   assert isinstance(x, torch.Tensor), f"x isn't {type(x)}"
   return mod.unwrap(x)
+
+# register torch.compile backend (backend="tiny") using AOT Autograd + TinyJit
+try:
+  from torch._dynamo.backends.registry import register_backend
+  from torch._functorch.aot_autograd import aot_module_simplified
+  _HAVE_TORCH_COMPILE = True
+except Exception:
+  _HAVE_TORCH_COMPILE = False
+
+if _HAVE_TORCH_COMPILE:
+  @register_backend
+  def tiny(gm: 'torch.fx.GraphModule', sample_inputs):
+    def my_compiler(gm: 'torch.fx.GraphModule', sample_inputs):
+      # Compile the FX graph into a TinyJit function that executes via tinygrad
+      @TinyJit
+      def tiny_function(*args: Tensor):
+        outs = gm(*[wrap(x) for x in args])
+        for x in outs: unwrap(x).realize()
+        return outs
+      # Bridge from torch tensors to tinygrad tensors and back
+      def torch_function(*args: torch.Tensor):
+        return tiny_function(*[unwrap(x.tiny()) for x in args])
+      return torch_function
+    return aot_module_simplified(gm, sample_inputs, decompositions={}, fw_compiler=my_compiler)
 class TinyBackend:
   def is_initialized(self): return True
   def is_available(self): return True
