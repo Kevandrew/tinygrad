@@ -8,7 +8,6 @@ from torch._functorch.aot_autograd import aot_module_simplified
 
 from tinygrad import Tensor, TinyJit
 
-@register_backend
 def tiny(gm:torch.fx.GraphModule, sample_inputs):
   def my_compiler(gm:torch.fx.GraphModule, sample_inputs):
     # TODO: the jit should capture the graph directly, not need three runs. this is a planned tinygrad refactor after becomes_map
@@ -21,6 +20,12 @@ def tiny(gm:torch.fx.GraphModule, sample_inputs):
     def torch_function(*args:torch.Tensor): return tiny_function(*[unwrap(x.tiny()) for x in args])
     return torch_function
   return aot_module_simplified(gm, sample_inputs, decompositions={}, fw_compiler=my_compiler)
+
+# Register backend under name "tiny" unless it’s already registered elsewhere
+try:
+  register_backend(tiny)
+except Exception:
+  pass
 
 if __name__ == "__main__":
   def foo(x, y):
